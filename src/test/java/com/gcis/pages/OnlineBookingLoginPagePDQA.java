@@ -9,6 +9,7 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.AriaRole;
 import com.microsoft.playwright.options.LoadState;
 import com.microsoft.playwright.options.WaitUntilState;
 
@@ -38,8 +39,11 @@ import java.util.concurrent.TimeUnit;
  *   echoes the answer in the response (captchaForACT) and it is used
  *   directly; environments without that field fall back to OCR
  *   (Vision/Tesseract via {@link CaptchaOcr}) with retries.
- * - The PDQAS smoke ({@code main()}) is login-only: service selection →
- *   captcha login → confirm the SPA left the login route.
+ * - The PDQA smoke ({@code main()}) logs in and then walks the PDQAS pages
+ *   in English (home appointment marker → What's New + "Next" → Change
+ *   Personal Email Address → Change Password), repeats the walk in
+ *   Traditional Chinese ({@code btn_zh-HK}) and Simplified Chinese
+ *   ({@code btn_zh-CN}), and finally logs out.
  */
 public class OnlineBookingLoginPagePDQA {
 
@@ -51,6 +55,27 @@ public class OnlineBookingLoginPagePDQA {
     public static final String FAMILIES_CLINICS_TEXT = "Families Clinics (Civil Service Eligible Persons)";
 
     private static final String LOGIN_ROUTE_HASH = "#/PDQAS/login";
+
+    /** Post-login hash routes covered by the PDQA journey. */
+    public static final String HOME_URL = "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS";
+    public static final String LATEST_NEWS_URL = HOME_URL + "/latestNews";
+    public static final String CHANGE_PROFILE_URL = HOME_URL + "/changeProfile";
+    public static final String CHANGE_PASSWORD_URL = HOME_URL + "/changePassword";
+
+    /** English marker texts that prove each page rendered successfully (exact UI copy). */
+    public static final String HOME_MARKER_TEXT = "You have the following appointment";
+    public static final String CHANGE_PROFILE_MARKER_TEXT = "Change Personal Email Address";
+    public static final String CHANGE_PASSWORD_MARKER_TEXT = "Change Password";
+
+    /** Traditional Chinese (zh-HK) marker texts for the same pages. */
+    public static final String HOME_MARKER_TEXT_ZH = "你有以下約期";
+    public static final String CHANGE_PROFILE_MARKER_TEXT_ZH = "更改個人電郵地址";
+    public static final String CHANGE_PASSWORD_MARKER_TEXT_ZH = "更改密碼";
+
+    /** Simplified Chinese (zh-CN) marker texts for the same pages. */
+    public static final String HOME_MARKER_TEXT_SC = "你有以下约期";
+    public static final String CHANGE_PROFILE_MARKER_TEXT_SC = "更改个人电邮地址";
+    public static final String CHANGE_PASSWORD_MARKER_TEXT_SC = "更改密码";
 
     /** Backend API paths used by the SPA (matched against on-the-wire response URLs). */
     public static final String CAPTCHA_API = "/online-booking-user/generateCaptcha/image";
@@ -69,6 +94,12 @@ public class OnlineBookingLoginPagePDQA {
     private final Locator loginButton;
     private final Locator reloadCaptchaButton;
     private final Locator familiesClinicsOption;
+    private final Locator nextButton;
+    private final Locator nextButtonZh;
+    private final Locator nextButtonSc;
+    private final Locator zhLanguageButton;
+    private final Locator scLanguageButton;
+    private final Locator logoutTrigger;
 
     /** A captcha seen on the wire: the image payload plus the test-env answer. */
     private record Captcha(String imageBase64, String actAnswer) {
@@ -97,6 +128,27 @@ public class OnlineBookingLoginPagePDQA {
         // the backend translations, so substring text matching is used.
         // Clicking the card routes to #/PDQAS/login.
         this.familiesClinicsOption = page.getByText(FAMILIES_CLINICS_TEXT).first();
+
+        // What's New "Next" buttons per UI language (MUI buttons carry their
+        // label in a child <span>, so accessible-name matching beats ids).
+        this.nextButton = page.getByRole(AriaRole.BUTTON,
+                new Page.GetByRoleOptions().setName("Next").setExact(true)).first();
+        this.nextButtonZh = page.getByRole(AriaRole.BUTTON,
+                new Page.GetByRoleOptions().setName("下一頁").setExact(true)).first();
+        this.nextButtonSc = page.getByRole(AriaRole.BUTTON,
+                new Page.GetByRoleOptions().setName("下一页").setExact(true)).first();
+        // The SPA header renders one language button per supported language
+        // with a stable id (btn_zh-HK / btn_zh-CN / btn_en); i18next swaps all
+        // texts in place on click.
+        this.zhLanguageButton = page.locator("#btn_zh-HK");
+        this.scLanguageButton = page.locator("#btn_zh-CN");
+
+        // Logout may render as a link or a button, and its label depends on
+        // the UI language (Logout / 登出 / 退出).
+        this.logoutTrigger = page.locator(
+                "button:has-text(\"Logout\"), a:has-text(\"Logout\"),"
+                        + " button:has-text(\"登出\"), a:has-text(\"登出\"),"
+                        + " button:has-text(\"退出\"), a:has-text(\"退出\")").first();
 
         // The SPA renders the captcha as an <img> fed by an XHR response; the
         // raw base64 only exists on the network layer, so capture it here.
@@ -389,15 +441,171 @@ public class OnlineBookingLoginPagePDQA {
         return !page.url().contains(LOGIN_ROUTE_HASH);
     }
 
+    // ---------- Post-login journey (English / 繁體 / 简体中文 / logout) ----------
+
+    /** Waits until the given text is rendered somewhere on the page (throws on timeout). */
+    public void waitForText(String text, long timeoutMillis) {
+        page.getByText(text).first()
+                .waitFor(new Locator.WaitForOptions().setTimeout(timeoutMillis));
+    }
+
+    /** True when the given text is currently rendered on the page. */
+    public boolean isTextVisible(String text) {
+        return page.getByText(text).first().isVisible();
+    }
+
+    /** Navigates the SPA to the given hash-route URL (the React app re-renders). */
+    public OnlineBookingLoginPagePDQA openRoute(String url) {
+        page.navigate(url, new Page.NavigateOptions()
+                .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        return this;
+    }
+
+    /** Navigates to the given hash-route URL and waits for its marker text. */
+    public OnlineBookingLoginPagePDQA openRouteAndWaitFor(String url, String markerText) {
+        openRoute(url);
+        waitForText(markerText, 20_000);
+        return this;
+    }
+
+    /** True when the browser is on the given hash route (ignoring a trailing slash). */
+    public boolean isOnRoute(String route) {
+        String url = page.url();
+        String hash = url.contains("#") ? url.substring(url.indexOf('#') + 1) : "";
+        if (hash.endsWith("/")) {
+            hash = hash.substring(0, hash.length() - 1);
+        }
+        return hash.equalsIgnoreCase(route);
+    }
+
+    /** Records one journey check; throws (failing the run/test) when it does not hold. */
+    private static void journeyCheck(String what, boolean ok) {
+        if (!ok) {
+            throw new IllegalStateException("Journey check failed: " + what);
+        }
+        System.out.println("[JOURNEY] ok: " + what);
+    }
+
+    /**
+     * Switches the UI language to Traditional Chinese by clicking the header
+     * language button (stable id {@code btn_zh-HK}, label "繁") and waits for
+     * the home page to re-render in Chinese. Call this while on the home route.
+     */
+    public void switchToTraditionalChinese() {
+        zhLanguageButton.click();
+        waitForText(HOME_MARKER_TEXT_ZH, 20_000);
+    }
+
+    /**
+     * Switches the UI language to Simplified Chinese by clicking the header
+     * language button (stable id {@code btn_zh-CN}, label "简") and waits for
+     * the home page to re-render in Simplified Chinese. Call this while on
+     * the home route.
+     */
+    public void switchToSimplifiedChinese() {
+        scLanguageButton.click();
+        waitForText(HOME_MARKER_TEXT_SC, 20_000);
+    }
+
+    /**
+     * Clicks "Logout" and waits for the SPA to return to the login route,
+     * falling back to waiting for the login form itself if the URL check
+     * times out (e.g. the app logs out via a full reload).
+     */
+    public void logout() {
+        logoutTrigger.click();
+        try {
+            page.waitForURL(url -> url.toString().contains(LOGIN_ROUTE_HASH),
+                    new Page.WaitForURLOptions().setTimeout(20_000));
+        } catch (PlaywrightException fallbackToForm) {
+            usernameInput.waitFor(new Locator.WaitForOptions().setTimeout(10_000));
+        }
+    }
+
+    /**
+     * One language walk of the PDQA pages (home → What's New + "Next" →
+     * change profile → change password), parameterized by the marker texts
+     * and the "Next" button of the current UI language. {@code firstStep}
+     * numbers the log messages (N = home, N+1 = what's news, N+2 = profile,
+     * N+3 = password). Assumes the browser is already on the home route.
+     */
+    private void languageWalk(String langLabel, int firstStep, String homeMarker,
+            String profileMarker, String passwordMarker, Locator nextButton) {
+        waitForText(homeMarker, 20_000);
+        journeyCheck("step " + firstStep + " (" + langLabel + "): home shows the appointment"
+                + " marker (URL: " + page.url() + ")", isOnRoute("/PDQAS"));
+
+        openRoute(LATEST_NEWS_URL);
+        nextButton.click();
+        page.waitForURL(url -> url.toString().contains("#/PDQAS")
+                        && !url.toString().contains("latestNews"),
+                new Page.WaitForURLOptions().setTimeout(20_000));
+        waitForText(homeMarker, 20_000);
+        journeyCheck("step " + (firstStep + 1) + " (" + langLabel + "): \"Next\" on what's-new"
+                        + " leads back to home with the appointment marker (URL: " + page.url() + ")",
+                isOnRoute("/PDQAS"));
+
+        openRouteAndWaitFor(CHANGE_PROFILE_URL, profileMarker);
+        journeyCheck("step " + (firstStep + 2) + " (" + langLabel + "): change-profile page"
+                + " shows its heading (URL: " + page.url() + ")",
+                isOnRoute("/PDQAS/changeProfile"));
+
+        openRouteAndWaitFor(CHANGE_PASSWORD_URL, passwordMarker);
+        journeyCheck("step " + (firstStep + 3) + " (" + langLabel + "): change-password page"
+                + " shows its heading (URL: " + page.url() + ")",
+                isOnRoute("/PDQAS/changePassword"));
+    }
+
+    /**
+     * Runs the full PDQA post-login journey and throws
+     * {@link IllegalStateException} on the first failed step:
+     *
+     *   English (steps 1-4):
+     *   1. Home (#/PDQAS) — "You have the following appointment"
+     *   2. What's New (/latestNews) — press "Next" → home marker again
+     *   3. Change Personal Email Address (/changeProfile)
+     *   4. Change Password (/changePassword)
+     *
+     *   Traditional Chinese (steps 5-8): 你有以下約期 / 更改個人電郵地址 /
+     *   更改密碼, "下一頁"
+     *
+     *   Simplified Chinese (steps 9-12): 你有以下约期 / 更改个人电邮地址 /
+     *   更改密码, "下一页"
+     *
+     *  13. Logout — back on the login route
+     */
+    public void postLoginJourney() {
+        // English walk: the SPA lands on home right after login.
+        languageWalk("EN", 1, HOME_MARKER_TEXT, CHANGE_PROFILE_MARKER_TEXT,
+                CHANGE_PASSWORD_MARKER_TEXT, nextButton);
+
+        openRoute(HOME_URL);
+        switchToTraditionalChinese();
+        languageWalk("繁體", 5, HOME_MARKER_TEXT_ZH, CHANGE_PROFILE_MARKER_TEXT_ZH,
+                CHANGE_PASSWORD_MARKER_TEXT_ZH, nextButtonZh);
+
+        openRoute(HOME_URL);
+        switchToSimplifiedChinese();
+        languageWalk("简体", 9, HOME_MARKER_TEXT_SC, CHANGE_PROFILE_MARKER_TEXT_SC,
+                CHANGE_PASSWORD_MARKER_TEXT_SC, nextButtonSc);
+
+        logout();
+        journeyCheck("step 13: back on the PDQAS login route after logout (URL: "
+                + page.url() + ")", page.url().contains(LOGIN_ROUTE_HASH));
+    }
+
     // ---------- Standalone local runner ----------
 
     /**
-     * Local smoke run — LOGIN-ONLY, no JUnit required. Launches Chromium,
-     * opens the service-selection root route ({@code #/login}), selects
-     * "Families Clinics (Civil Service Eligible Persons)", logs in with a
-     * real account (captcha solved via {@link #solveCurrentCaptcha(long)},
-     * retrying like {@code OnlineBookingOcrLoginTest}) and confirms the SPA
-     * left the PDQAS login route.
+     * Local smoke run of the PDQA login + journey — no JUnit required.
+     * Launches Chromium, opens the service-selection root route
+     * ({@code #/login}), selects "Families Clinics (Civil Service Eligible
+     * Persons)", logs in with a real account (captcha solved via
+     * {@link #solveCurrentCaptcha(long)}, retrying like
+     * {@code OnlineBookingOcrLoginTest}), then walks the PDQAS pages in
+     * English (steps 1-4), Traditional Chinese (steps 5-8) and Simplified
+     * Chinese (steps 9-12), and finally logs out (step 13, see
+     * {@link #postLoginJourney()}).
      *
      * Credentials (never hard-code secrets): -Dob.login=... -Dob.password=...
      * or PDQA_LOGIN / PDQA_PASSWORD env vars; the run aborts when they are
@@ -510,11 +718,13 @@ public class OnlineBookingLoginPagePDQA {
                 check("login accepted (maxAttempts=" + maxAttempts
                         + (failure == null ? "" : "; " + failure) + ")", accepted);
 
-                // Login-only: confirm we are off the login route and report
-                // where the SPA landed.
-                check("left the PDQAS login route", loginPage.hasLeftLoginPage());
-                System.out.println("[SMOKE] OK — PDQAS login-only passed, now at: "
-                        + loginPage.currentUrl());
+                // ---- Post-login journey: English/繁體/简体 walks + logout ----
+                loginPage.postLoginJourney();
+
+                System.out.println("[SMOKE] OK — PDQA journey passed: login → home → what's new"
+                        + " (Next → home) → change profile → change password → 繁體 (你有以下約期,"
+                        + " 下一頁, 更改個人電郵地址, 更改密碼) → 简体 (你有以下约期, 下一页,"
+                        + " 更改个人电邮地址, 更改密码) → logout");
             } finally {
                 context.close();
                 browser.close();

@@ -193,9 +193,9 @@ switch -Regex ($Target) {
         exit $LASTEXITCODE
     }
     '^pdqa$' {
-        Write-Host 'Running OnlineBookingLoginPagePDQA standalone (Families Clinics, login-only)...'
+        Write-Host 'Running OnlineBookingLoginPagePDQA standalone (Families Clinics, login + EN/TC/SC walk + logout)...'
         # Direct local run of the PDQAS page object main(): service selection →
-        # login (no JUnit involved).
+        # login → English/繁體/简体 walks → logout (no JUnit involved).
         & $MVN -B test-compile exec:java @Opts @CredPDQA '-Dexec.mainClass=com.gcis.pages.OnlineBookingLoginPagePDQA' '-Dexec.classpathScope=test'
         exit $LASTEXITCODE
     }
