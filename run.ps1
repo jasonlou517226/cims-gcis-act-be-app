@@ -17,7 +17,12 @@
 # OCR login credentials (either):
 #   1. Environment variables OB_LOGIN / OB_PASSWORD  (e.g.  $env:OB_LOGIN='xxx'; $env:OB_PASSWORD='yyy'; .\run.ps1 ocr)
 #   2. Built-in test account when not set
-#   OCR captcha attempts: OB_ATTEMPTS (default 5; auto refresh captcha image and retry on OCR mistake)
+#   Captcha budget (PRD has no captchaForACT, so OCR is used there):
+#     OB_ATTEMPTS    login submissions, default 15
+#     OB_READS       captcha images read, default 60 (refreshing an image is not a failed login)
+#     OCR_MIN_AGREE  minimum agreement before an OCR answer is submitted, default 3 of 4
+#                    preprocessing variants (measured ~42% right per submission vs ~21% when
+#                    submitting everything); 1 restores "submit any 4-character read"
 #
 # StdHS journey credentials (target: stdhs):
 #   1. Environment variables STDHS_LOGIN / STDHS_PASSWORD
@@ -25,7 +30,16 @@
 #
 # PDQA login credentials (target: pdqa):
 #   1. Environment variables PDQA_LOGIN / PDQA_PASSWORD
-#   2. Built-in Families Clinics test account when not set
+#   2. Built-in Families Clinics test account of the selected -Env when not set
+#
+# Environments (-Env, applies to booking | ocr | all | stdhs | pdqa; default NonPRD):
+#   -Env NonPRD   testing.clinical.dh.gov.hk   (built-in test accounts)
+#   -Env PRD1     www.clinical.dh.gov.hk      (PRD test accounts)
+#   -Env PRD2     www1.clinical.dh.gov.hk
+#   -Env PRD3     www2.clinical.dh.gov.hk
+#   Each environment has its own login URL per service and its own account;
+#   both are passed to Java as -Dob.loginUrl / -Dob.login / -Dob.password.
+#   e.g.  .\run.ps1 ocr -Env PRD1 -H -S    .\run.ps1 stdhs -Env PRD2    .\run.ps1 pdqa -Env PRD3 -H
 #
 # Portal / upload credentials (targets: portal, upload):
 #   1. Environment variables TEST_USERNAME / TEST_PASSWORD
@@ -38,6 +52,7 @@
 # Flags (can be combined with any target above):
 #   -H / -S      headed mode (fullscreen browser) / slow motion (2s per action)
 #   -NH / -NS    force headless / normal speed (portal & upload default to headed + slowmo)
+#   -Env X       environment under test: NonPRD (default) | PRD1 | PRD2 | PRD3
 #   Upload journey also pauses 2s after each step (-Dstep.pause.ms=N, 0 disables).
 #
 # Notes:
@@ -55,6 +70,7 @@ param(
     [switch]$S,
     [switch]$NH,
     [switch]$NS,
+    [ValidateSet('NonPRD', 'PRD1', 'PRD2', 'PRD3')] [string]$Env = 'NonPRD',
     [switch]$Help
 )
 
@@ -62,7 +78,10 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
 if ($Help) {
-    Get-Content -LiteralPath $PSCommandPath | Select-Object -Skip 1 -First 29 | ForEach-Object { $_ -replace '^# ?', '' }
+    # Print the leading comment block (every line up to param()).
+    $header = Get-Content -LiteralPath $PSCommandPath | Select-Object -First 80
+    $lines = @(); foreach ($l in $header) { if ($l -like 'param(*') { break }; $lines += $l }
+    $lines | ForEach-Object { $_ -replace '^# ?', '' }
     exit 0
 }
 
@@ -148,21 +167,61 @@ if ($Headed -eq 'true') { Write-Host 'Headed mode (fullscreen)' }
 if ($Slowmo -eq 'true') { Write-Host 'Slow motion (2s per action)' }
 
 $Opts = @("-Dheaded=$Headed", "-Dslowmo=$Slowmo")
-$Cred = @(
-    "-Dob.login=$(if ($env:OB_LOGIN) { $env:OB_LOGIN } else { '1064984038' })",
-    "-Dob.password=$(if ($env:OB_PASSWORD) { $env:OB_PASSWORD } else { 'Gold1234{}8' })",
-    "-Dob.attempts=$(if ($env:OB_ATTEMPTS) { $env:OB_ATTEMPTS } else { 15 })"
-)
-$CredStdHS = @(
-    "-Dob.login=$(if ($env:STDHS_LOGIN) { $env:STDHS_LOGIN } else { '7620550380' })",
-    "-Dob.password=$(if ($env:STDHS_PASSWORD) { $env:STDHS_PASSWORD } else { 'Gold1234{}NN2' })",
-    "-Dob.attempts=$(if ($env:OB_ATTEMPTS) { $env:OB_ATTEMPTS } else { 15 })"
-)
-$CredPDQA = @(
-    "-Dob.login=$(if ($env:PDQA_LOGIN) { $env:PDQA_LOGIN } else { '7620552960' })",
-    "-Dob.password=$(if ($env:PDQA_PASSWORD) { $env:PDQA_PASSWORD } else { 'Gold1234{}' })",
-    "-Dob.attempts=$(if ($env:OB_ATTEMPTS) { $env:OB_ATTEMPTS } else { 15 })"
-)
+
+# ---------- Environments: login URL per service + built-in accounts ----------
+# Java derives every other route from the login URL's base (see -Dob.loginUrl).
+$LoginUrls = @{
+    NonPRD = @{
+        fhsch = 'https://testing.clinical.dh.gov.hk/dhOnlineBooking/#/FHS-CH/login'
+        stdhs = 'https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/StdHS/login'
+        pdqa  = 'https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS/login'
+    }
+    PRD1   = @{
+        fhsch = 'https://www.clinical.dh.gov.hk/OnlineBookingWeb/#/FHS-CH/login'
+        stdhs = 'https://www.clinical.dh.gov.hk/OnlineBookingWeb/#/StdHS/login'
+        pdqa  = 'https://www.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS/login'
+    }
+    PRD2   = @{
+        fhsch = 'https://www1.clinical.dh.gov.hk/OnlineBookingWeb/#/FHS-CH/login'
+        stdhs = 'https://www1.clinical.dh.gov.hk/OnlineBookingWeb/#/StdHS/login'
+        pdqa  = 'https://www1.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS/login'
+    }
+    PRD3   = @{
+        fhsch = 'https://www2.clinical.dh.gov.hk/OnlineBookingWeb/#/FHS-CH/login'
+        stdhs = 'https://www2.clinical.dh.gov.hk/OnlineBookingWeb/#/StdHS/login'
+        pdqa  = 'https://www2.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS/login'
+    }
+}
+$PrdAccounts = @{   # PRD1 / PRD2 / PRD3 share the same test accounts
+    fhsch = @('2175091750', 'Gold1234{}KKKK')
+    stdhs = @('1064930438', 'Gold1234{}KKKK')
+    pdqa  = @('8731639432', 'Gold1234{}KKKKK')
+}
+$Accounts = @{
+    NonPRD = @{
+        fhsch = @('1064984038', 'Gold1234{}8')
+        stdhs = @('7620550380', 'Gold1234{}NN2')
+        pdqa  = @('7620552960', 'Gold1234{}')
+    }
+    PRD1 = $PrdAccounts; PRD2 = $PrdAccounts; PRD3 = $PrdAccounts
+}
+
+# -Dob.* options for one service in the selected -Env (login URL, account,
+# captcha budget). Per-service env vars override the built-in account.
+function Build-Cred([string]$Service, [string]$LoginVar, [string]$PasswordVar) {
+    $acct    = $Accounts[$Env][$Service]
+    $login   = if ([Environment]::GetEnvironmentVariable($LoginVar))   { [Environment]::GetEnvironmentVariable($LoginVar) }   else { $acct[0] }
+    $password = if ([Environment]::GetEnvironmentVariable($PasswordVar)) { [Environment]::GetEnvironmentVariable($PasswordVar) } else { $acct[1] }
+    $attempts = if ($env:OB_ATTEMPTS) { $env:OB_ATTEMPTS } else { 15 }
+    $reads    = if ($env:OB_READS) { $env:OB_READS } else { 60 }
+    $minAgree = if ($env:OCR_MIN_AGREE) { $env:OCR_MIN_AGREE } else { 3 }
+    return @("-Dob.loginUrl=$($LoginUrls[$Env][$Service])", "-Dob.login=$login", "-Dob.password=$password",
+        "-Dob.attempts=$attempts", "-Dob.reads=$reads", "-Docr.minAgree=$minAgree")
+}
+$Cred      = Build-Cred 'fhsch' 'OB_LOGIN'    'OB_PASSWORD'
+$CredStdHS = Build-Cred 'stdhs' 'STDHS_LOGIN' 'STDHS_PASSWORD'
+$CredPDQA  = Build-Cred 'pdqa'  'PDQA_LOGIN'  'PDQA_PASSWORD'
+Write-Host "Environment: $Env"
 
 # ---------- Run ----------
 switch -Regex ($Target) {
@@ -179,7 +238,7 @@ switch -Regex ($Target) {
     '^booking$' {
         Write-Host 'Running OnlineBookingLoginPage standalone smoke + OCR auto login...'
         # 1) Direct local run of the page object's main() (no JUnit involved).
-        & $MVN -B test-compile exec:java @Opts '-Dexec.mainClass=com.gcis.pages.OnlineBookingLoginPage' '-Dexec.classpathScope=test'
+        & $MVN -B test-compile exec:java @Opts @Cred '-Dexec.mainClass=com.gcis.pages.OnlineBookingLoginPage' '-Dexec.classpathScope=test'
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         # 2) OCR captcha auto login.
         & $MVN -B test @Opts @Cred '-Dtest=OnlineBookingOcrLoginTest'

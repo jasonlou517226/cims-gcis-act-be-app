@@ -21,9 +21,14 @@ import java.util.concurrent.TimeUnit;
 /**
  * Page Object for the DH Online Booking SPA (React, hash routing).
  *
- * Target: https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/FHS-CH/login
- * (reached via the service-selection root route {@code #/login}, where the
- * "Child Health Service" option routes to the FHS-CH login form)
+ * Target: https://testing.clinical.dh.gov.hk/dhOnlineBooking/#/FHS-CH/login
+ * (Non-PRD; the {@code dhOnlineBooking} path forwards to the SPA root, where
+ * the service-selection route {@code #/login} lists "Child Health Service",
+ * which routes to the FHS-CH login form). PRD1/2/3 run the same SPA under
+ * OnlineBookingWeb on www / www1 / www2.clinical.dh.gov.hk — pass the login
+ * URL of the environment with {@code -Dob.loginUrl=...} (see run.ps1 -Env).
+ * All post-login routes are derived from the real SPA base captured by
+ * {@link #open()}, so entry aliases such as dhOnlineBooking are handled.
  *
  * Notes:
  * - The SPA is a React app served from a single index.html; real "pages" are
@@ -44,16 +49,18 @@ import java.util.concurrent.TimeUnit;
  */
 public class OnlineBookingLoginPage {
 
-    public static final String URL = "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/FHS-CH/login";
+    /** Non-PRD login URL (default); override with -Dob.loginUrl for PRD1/2/3. */
+    public static final String URL = "https://testing.clinical.dh.gov.hk/dhOnlineBooking/#/FHS-CH/login";
 
-    /** Root service-selection login route and the FHS-CH option label on it. */
-    public static final String SERVICE_SELECTION_URL = "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/login";
+    /** Service-selection option label on the SPA root route {@code #/login}. */
     public static final String CHILD_HEALTH_SERVICE_TEXT = "Child Health Service";
 
-    /** Post-login hash routes covered by the smoke journey. */
-    public static final String HOME_URL = "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/FHS-CH";
-    public static final String CHANGE_PASSWORD_URL = HOME_URL + "/changePassword";
-    public static final String LATEST_NEWS_URL = HOME_URL + "/latestNews";
+    private static final String LOGIN_ROUTE_HASH = "#/FHS-CH/login";
+
+    /** Post-login hash routes (relative to the SPA base captured by {@link #open()}). */
+    public static final String HOME_ROUTE = "#/FHS-CH";
+    public static final String CHANGE_PASSWORD_ROUTE = HOME_ROUTE + "/changePassword";
+    public static final String LATEST_NEWS_ROUTE = HOME_ROUTE + "/latestNews";
 
     /** English marker texts that prove each route rendered successfully (exact UI copy). */
     public static final String HOME_MARKER_TEXT = "You can make appointment for the following services:";
@@ -71,8 +78,6 @@ public class OnlineBookingLoginPage {
     public static final String CHANGE_PASSWORD_MARKER_TEXT_SC = "更改密码";
     public static final String LATEST_NEWS_MARKER_TEXT_SC = "母婴健康院调整服务";
 
-    private static final String LOGIN_ROUTE_HASH = "#/FHS-CH/login";
-
     /** Backend API paths used by the SPA (matched against on-the-wire response URLs). */
     public static final String CAPTCHA_API = "/online-booking-user/generateCaptcha/image";
     public static final String LOGIN_API = "/online-booking-user/loginWithSam";
@@ -82,6 +87,16 @@ public class OnlineBookingLoginPage {
     public static final int RESP_CAPTCHA_FAIL = 113;
 
     private final Page page;
+
+    /** Login URL of the environment under test, e.g. .../#/FHS-CH/login. */
+    private final String loginUrl;
+
+    /**
+     * Real SPA base (origin + path, no hash) of the environment. Initialised
+     * from the login URL and re-captured by {@link #open()} after any entry
+     * alias (e.g. dhOnlineBooking) has forwarded to the app.
+     */
+    private String appBase;
 
     // Locators (MUI inputs rendered by the React SPA)
     private final Locator usernameInput;
@@ -111,12 +126,32 @@ public class OnlineBookingLoginPage {
     /** How long the queue must stay quiet before its newest payload is considered "on screen". */
     private static final long SETTLE_MILLIS = 800;
 
+    /**
+     * Minimum OCR agreement (Tesseract preprocessing variants that returned
+     * the same text, 1–4) required before an answer is submitted; weaker reads
+     * are treated as unreadable and the image is refreshed instead. Measured
+     * on 399 labelled test-env captchas: submitting everything is 21% right
+     * per submission, requiring 3+ agreeing variants is 42% (wrong submissions
+     * per successful login ~3.7 → ~1.4) for only ~2 extra image refreshes.
+     * 1 restores "submit any 4-character read". Override with -Docr.minAgree=N.
+     */
+    private static final int OCR_MIN_AGREE = Math.max(1, Integer.getInteger("ocr.minAgree", 3));
+
     /** Result of the most recent loginWithSam call (respCode / errMsg from JSON body). */
     private volatile Integer lastLoginRespCode;
     private volatile String lastLoginErrMsg;
 
+    /** Creates the page object for the Non-PRD environment ({@link #URL}). */
     public OnlineBookingLoginPage(Page page) {
+        this(page, URL);
+    }
+
+    /** Creates the page object for the environment behind the given login URL. */
+    public OnlineBookingLoginPage(Page page, String loginUrl) {
         this.page = page;
+        this.loginUrl = loginUrl;
+        this.appBase = trimHash(loginUrl);
+
         // ID-based XPath locators for the Online Booking SPA login form
         this.usernameInput = page.locator("//*[@id=\"login_name\"]");
         this.passwordInput = page.locator("//*[@id=\"login_password\"]");
@@ -275,15 +310,31 @@ public class OnlineBookingLoginPage {
         return body.substring(start, end);
     }
 
+    /** Strips the "#..." fragment so a URL can be re-based onto another hash route. */
+    private static String trimHash(String url) {
+        int i = url.indexOf('#');
+        return i >= 0 ? url.substring(0, i) : url;
+    }
+
+    /** Full URL of a hash route in the current environment (e.g. {@code #/FHS-CH/changePassword}). */
+    public String route(String hashRoute) {
+        return appBase + hashRoute;
+    }
+
     /**
-     * Opens the SPA through the service-selection root route: navigates to
+     * Opens the SPA through the service-selection root route of the
+     * environment: navigates to the base of {@link #loginUrl} with
      * {@code #/login}, clicks the "Child Health Service" option and waits for
      * the FHS-CH login form to render (the SPA lazy-loads the service's
-     * micro-app after the route change). Throws when the login form does not
-     * appear or the browser does not end up on the FHS-CH login route.
+     * micro-app after the route change). Entry aliases such as dhOnlineBooking
+     * forward to that route by themselves. When the picker is absent (the
+     * route already is the login form), the login URL is opened directly.
+     * Afterwards the real SPA base is captured for all later routes. Throws
+     * when the login form does not appear or the route is not the FHS-CH
+     * login route.
      */
     public void open() {
-        page.navigate(SERVICE_SELECTION_URL, new Page.NavigateOptions()
+        page.navigate(trimHash(loginUrl) + "#/login", new Page.NavigateOptions()
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         // Wait for the SPA to finish bootstrapping and render the service picker
         try {
@@ -293,13 +344,20 @@ public class OnlineBookingLoginPage {
             // Some analytics/long-poll requests may keep the network busy;
             // the element waits below are the authoritative check.
         }
-        childHealthServiceOption.waitFor(new Locator.WaitForOptions().setTimeout(20_000));
-        childHealthServiceOption.click();
+        try {
+            childHealthServiceOption.waitFor(new Locator.WaitForOptions().setTimeout(15_000));
+            childHealthServiceOption.click();
+        } catch (PlaywrightException noPicker) {
+            page.navigate(loginUrl, new Page.NavigateOptions()
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        }
         usernameInput.waitFor(new Locator.WaitForOptions().setTimeout(20_000));
         if (!page.url().contains(LOGIN_ROUTE_HASH)) {
             throw new IllegalStateException("Expected the FHS-CH login route after selecting"
                     + " Child Health Service, but at: " + page.url());
         }
+        // Remember where the SPA really lives (an entry alias has forwarded by now).
+        appBase = trimHash(page.url());
     }
 
     public OnlineBookingLoginPage fillUsername(String username) {
@@ -408,7 +466,20 @@ public class OnlineBookingLoginPage {
                     + latest.actAnswer());
             return latest.actAnswer();
         }
-        return CaptchaOcr.solveClean(latest.imageBase64());
+        // OCR fallback (no captchaForACT, e.g. PRD): only hand back a read the
+        // preprocessing/PSM passes agree on. A low-consensus guess is reported
+        // as unreadable so the caller refreshes the image instead of sending a
+        // wrong answer to the backend (a failed login submission).
+        CaptchaOcr.Result ocr = CaptchaOcr.solveCleanWithConfidence(latest.imageBase64());
+        if (ocr == null) {
+            return null;
+        }
+        if (ocr.agree() != null && ocr.agree() < OCR_MIN_AGREE) {
+            System.out.println("[captcha] OCR too weak (" + ocr.agree() + " of 4 preprocessing"
+                    + " variants agree, need " + OCR_MIN_AGREE + "), skipping image: " + ocr.text());
+            return null;
+        }
+        return ocr.text();
     }
 
     /** Clicks "Renew the image" to request a fresh captcha (also consumed by {@link #solveCurrentCaptcha(long)}). */
@@ -476,27 +547,27 @@ public class OnlineBookingLoginPage {
 
     /** Opens the Home route and waits for the services-menu marker text. */
     public OnlineBookingLoginPage openHome() {
-        return openRouteAndWaitFor(HOME_URL, HOME_MARKER_TEXT);
+        return openRouteAndWaitFor(route(HOME_ROUTE), HOME_MARKER_TEXT);
     }
 
     /** Opens the Change Password route and waits for its heading marker text. */
     public OnlineBookingLoginPage openChangePassword() {
-        return openRouteAndWaitFor(CHANGE_PASSWORD_URL, CHANGE_PASSWORD_MARKER_TEXT);
+        return openRouteAndWaitFor(route(CHANGE_PASSWORD_ROUTE), CHANGE_PASSWORD_MARKER_TEXT);
     }
 
     /** Opens the What's New route and waits for its first news-item marker text. */
     public OnlineBookingLoginPage openLatestNews() {
-        return openRouteAndWaitFor(LATEST_NEWS_URL, LATEST_NEWS_MARKER_TEXT);
+        return openRouteAndWaitFor(route(LATEST_NEWS_ROUTE), LATEST_NEWS_MARKER_TEXT);
     }
 
     /** Opens the Change Password route and waits for the Chinese heading marker. */
     public OnlineBookingLoginPage openChangePasswordChinese() {
-        return openRouteAndWaitFor(CHANGE_PASSWORD_URL, CHANGE_PASSWORD_MARKER_TEXT_ZH);
+        return openRouteAndWaitFor(route(CHANGE_PASSWORD_ROUTE), CHANGE_PASSWORD_MARKER_TEXT_ZH);
     }
 
     /** Opens the What's New route and waits for the Chinese news-item marker. */
     public OnlineBookingLoginPage openLatestNewsChinese() {
-        return openRouteAndWaitFor(LATEST_NEWS_URL, LATEST_NEWS_MARKER_TEXT_ZH);
+        return openRouteAndWaitFor(route(LATEST_NEWS_ROUTE), LATEST_NEWS_MARKER_TEXT_ZH);
     }
 
     /** Clicks the "Back" button (Change Password page returns to Home). */
@@ -533,12 +604,12 @@ public class OnlineBookingLoginPage {
 
     /** Opens the Change Password route and waits for the Simplified Chinese heading marker. */
     public OnlineBookingLoginPage openChangePasswordSimplifiedChinese() {
-        return openRouteAndWaitFor(CHANGE_PASSWORD_URL, CHANGE_PASSWORD_MARKER_TEXT_SC);
+        return openRouteAndWaitFor(route(CHANGE_PASSWORD_ROUTE), CHANGE_PASSWORD_MARKER_TEXT_SC);
     }
 
     /** Opens the What's New route and waits for the Simplified Chinese news-item marker. */
     public OnlineBookingLoginPage openLatestNewsSimplifiedChinese() {
-        return openRouteAndWaitFor(LATEST_NEWS_URL, LATEST_NEWS_MARKER_TEXT_SC);
+        return openRouteAndWaitFor(route(LATEST_NEWS_ROUTE), LATEST_NEWS_MARKER_TEXT_SC);
     }
 
     /** Clicks the "下一页" button (Simplified Chinese What's New page returns to Home). */
@@ -703,6 +774,8 @@ public class OnlineBookingLoginPage {
      *
      * Credentials (never hard-code secrets): -Dob.login=... -Dob.password=...
      * or OB_LOGIN / OB_PASSWORD env vars; the run aborts when they are absent.
+     * Environment: -Dob.loginUrl=... selects the login URL under test
+     * (default Non-PRD {@link #URL}; run.ps1 -Env PRD1/PRD2/PRD3 sets it).
      *
      * Run with Maven exec (test scope includes this class):
      *   mvn test-compile exec:java \
@@ -719,6 +792,9 @@ public class OnlineBookingLoginPage {
 
         String login = firstNonBlank(System.getProperty("ob.login"), System.getenv("OB_LOGIN"));
         String password = firstNonBlank(System.getProperty("ob.password"), System.getenv("OB_PASSWORD"));
+        // Environment under test: Non-PRD by default, PRD1/2/3 via -Dob.loginUrl (run.ps1 -Env).
+        String loginUrl = System.getProperty("ob.loginUrl", URL);
+        System.out.println("[SMOKE] environment login URL: " + loginUrl);
         if (login == null || password == null) {
             System.out.println("[SMOKE] FAILED: the full journey needs real credentials — set"
                     + " -Dob.login/-Dob.password or OB_LOGIN/OB_PASSWORD env vars");
@@ -742,25 +818,34 @@ public class OnlineBookingLoginPage {
             page.setDefaultTimeout(30_000);
 
             try {
-                OnlineBookingLoginPage loginPage = new OnlineBookingLoginPage(page);
+                OnlineBookingLoginPage loginPage = new OnlineBookingLoginPage(page, loginUrl);
                 loginPage.open();
 
                 check("login form is visible", loginPage.isLoginFormVisible());
                 check("captcha input is visible", loginPage.isCaptchaVisible());
 
                 // ---- Login (captcha retry loop, mirrors OnlineBookingOcrLoginTest) ----
-                final int maxAttempts = Integer.getInteger("ob.attempts", 5);
+                // Two budgets: captcha images read (cheap — a weak OCR read just
+                // refreshes the image) and login submissions sent (each wrong one
+                // is a failed login on the backend, so only confident reads go out).
+                final int maxAttempts = Integer.getInteger("ob.attempts", 10);
+                final int maxReads = Integer.getInteger("ob.reads", 60);
                 boolean accepted = false;
                 String failure = null;
-                for (int attempt = 1; attempt <= maxAttempts && !accepted; attempt++) {
+                int attempt = 0;
+                int reads = 0;
+                while (!accepted && attempt < maxAttempts && reads < maxReads) {
                     String answer = loginPage.solveCurrentCaptcha(20_000);
+                    reads++;
                     if (answer == null || answer.length() != 4) {
-                        System.out.println("attempt " + attempt + ": captcha unreadable"
+                        System.out.println("read " + reads + "/" + maxReads + ": captcha unreadable"
                                 + (answer == null ? "" : " [" + answer + "]") + ", renewing image");
                         loginPage.reloadCaptcha();
                         continue;
                     }
-                    System.out.println("attempt " + attempt + ": captcha answer = " + answer);
+                    attempt++;
+                    System.out.println("attempt " + attempt + "/" + maxAttempts + " (read " + reads
+                            + "): captcha answer = " + answer);
                     // Re-fill credentials every time: the SPA clears the form
                     // after a failed login attempt.
                     loginPage.fillUsername(login);
@@ -808,7 +893,13 @@ public class OnlineBookingLoginPage {
                     failure = "backend rejected login (" + errMsgOf(body) + ")";
                     break;
                 }
-                check("login accepted (maxAttempts=" + maxAttempts
+                if (!accepted && failure == null) {
+                    failure = reads >= maxReads
+                            ? "no confident captcha read within " + maxReads + " images"
+                            : "gave up after " + attempt + " submissions";
+                }
+                check("login accepted (submissions=" + attempt + "/" + maxAttempts
+                        + ", images read=" + reads + "/" + maxReads
                         + (failure == null ? "" : "; " + failure) + ")", accepted);
 
                 // ---- Post-login journey: steps 1-6 (shared with OnlineBookingOcrLoginTest) ----

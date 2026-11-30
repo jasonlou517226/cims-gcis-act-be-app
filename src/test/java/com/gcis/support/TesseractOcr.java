@@ -106,12 +106,31 @@ public final class TesseractOcr {
     }
 
     /**
+     * One OCR read: the best candidate plus how strongly the preprocessing /
+     * PSM passes agreed on it. {@code votes} is the number of passes that
+     * returned this candidate and {@code distinctVariants} how many different
+     * preprocessing variants they came from (maximum = variants x
+     * {@link #PSM_MODES}.length). A low count means the image is ambiguous and
+     * the answer is a guess; callers can then skip it instead of submitting.
+     * The non-4-char fallback carries {@code votes = 0}.
+     */
+    public record Result(String text, int votes, int distinctVariants) {
+    }
+
+    /**
      * Runs OCR on a base64-encoded JPEG and returns the best alphanumeric
      * candidate found (upper-cased), or {@code null} on failure. Callers
      * should validate the length (captcha answers are 4 chars) and retry with
-     * a fresh captcha when in doubt.
+     * a fresh captcha when in doubt. Use {@link #solveWithVotes(String)} to
+     * also get the consensus strength behind the candidate.
      */
-    public static synchronized String solve(String base64Image) {
+    public static String solve(String base64Image) {
+        Result result = solveWithVotes(base64Image);
+        return result == null ? null : result.text();
+    }
+
+    /** Same as {@link #solve(String)}, plus the consensus strength of the candidate. */
+    public static synchronized Result solveWithVotes(String base64Image) {
         if (base64Image == null || base64Image.isEmpty()) {
             return null;
         }
@@ -153,7 +172,10 @@ public final class TesseractOcr {
                     winnerVariants = variants;
                 }
             }
-            return winner != null ? winner : longest;
+            if (winner != null) {
+                return new Result(winner, (int) winnerVotes, (int) winnerVariants);
+            }
+            return longest != null ? new Result(longest, 0, 0) : null;
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();

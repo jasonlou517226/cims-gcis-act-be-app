@@ -25,9 +25,12 @@ import java.util.concurrent.TimeUnit;
  * selection and routes differ.
  *
  * Target: https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS/login
- * (reached via the service-selection root route {@code #/login}, where the
- * "Families Clinics (Civil Service Eligible Persons)" option routes to the
- * PDQAS login form)
+ * (Non-PRD; reached via the service-selection root route {@code #/login},
+ * where the "Families Clinics (Civil Service Eligible Persons)" option
+ * routes to the PDQAS login form). PRD1/2/3 run the same SPA on www / www1 /
+ * www2.clinical.dh.gov.hk — pass the login URL of the environment with
+ * {@code -Dob.loginUrl=...} (see run.ps1 -Env). All post-login routes are
+ * derived from the SPA base.
  *
  * Notes:
  * - The SPA is a React app served from a single index.html; real "pages" are
@@ -47,20 +50,19 @@ import java.util.concurrent.TimeUnit;
  */
 public class OnlineBookingLoginPagePDQA {
 
+    /** Non-PRD login URL (default); override with -Dob.loginUrl for PRD1/2/3. */
     public static final String URL = "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS/login";
 
-    /** Root service-selection login route and the PDQAS option label on it. */
-    public static final String SERVICE_SELECTION_URL =
-            "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/login";
+    /** Service-selection option label on the SPA root route {@code #/login}. */
     public static final String FAMILIES_CLINICS_TEXT = "Families Clinics (Civil Service Eligible Persons)";
 
     private static final String LOGIN_ROUTE_HASH = "#/PDQAS/login";
 
-    /** Post-login hash routes covered by the PDQA journey. */
-    public static final String HOME_URL = "https://testing.clinical.dh.gov.hk/OnlineBookingWeb/#/PDQAS";
-    public static final String LATEST_NEWS_URL = HOME_URL + "/latestNews";
-    public static final String CHANGE_PROFILE_URL = HOME_URL + "/changeProfile";
-    public static final String CHANGE_PASSWORD_URL = HOME_URL + "/changePassword";
+    /** Post-login hash routes (relative to the SPA base captured by {@link #open()}). */
+    public static final String HOME_ROUTE = "#/PDQAS";
+    public static final String LATEST_NEWS_ROUTE = HOME_ROUTE + "/latestNews";
+    public static final String CHANGE_PROFILE_ROUTE = HOME_ROUTE + "/changeProfile";
+    public static final String CHANGE_PASSWORD_ROUTE = HOME_ROUTE + "/changePassword";
 
     /** English marker texts that prove each page rendered successfully (exact UI copy). */
     public static final String HOME_MARKER_TEXT = "You have the following appointment";
@@ -87,6 +89,16 @@ public class OnlineBookingLoginPagePDQA {
 
     private final Page page;
 
+    /** Login URL of the environment under test, e.g. .../#/PDQAS/login. */
+    private final String loginUrl;
+
+    /**
+     * Real SPA base (origin + path, no hash) of the environment. Initialised
+     * from the login URL and re-captured by {@link #open()} after any entry
+     * alias has forwarded to the app.
+     */
+    private String appBase;
+
     // Locators (MUI inputs rendered by the React SPA)
     private final Locator usernameInput;
     private final Locator passwordInput;
@@ -111,12 +123,32 @@ public class OnlineBookingLoginPagePDQA {
     /** How long the queue must stay quiet before its newest payload is considered "on screen". */
     private static final long SETTLE_MILLIS = 800;
 
+    /**
+     * Minimum OCR agreement (Tesseract preprocessing variants that returned
+     * the same text, 1–4) required before an answer is submitted; weaker reads
+     * are treated as unreadable and the image is refreshed instead. Measured
+     * on 399 labelled test-env captchas: submitting everything is 21% right
+     * per submission, requiring 3+ agreeing variants is 42% (wrong submissions
+     * per successful login ~3.7 → ~1.4) for only ~2 extra image refreshes.
+     * 1 restores "submit any 4-character read". Override with -Docr.minAgree=N.
+     */
+    private static final int OCR_MIN_AGREE = Math.max(1, Integer.getInteger("ocr.minAgree", 3));
+
     /** Result of the most recent loginWithSam call (respCode / errMsg from JSON body). */
     private volatile Integer lastLoginRespCode;
     private volatile String lastLoginErrMsg;
 
+    /** Creates the page object for the Non-PRD environment ({@link #URL}). */
     public OnlineBookingLoginPagePDQA(Page page) {
+        this(page, URL);
+    }
+
+    /** Creates the page object for the environment behind the given login URL. */
+    public OnlineBookingLoginPagePDQA(Page page, String loginUrl) {
         this.page = page;
+        this.loginUrl = loginUrl;
+        this.appBase = trimHash(loginUrl);
+
         // ID-based XPath locators for the Online Booking SPA login form
         this.usernameInput = page.locator("//*[@id=\"login_name\"]");
         this.passwordInput = page.locator("//*[@id=\"login_password\"]");
@@ -266,16 +298,29 @@ public class OnlineBookingLoginPagePDQA {
         return body.substring(start, end);
     }
 
+    /** Strips the "#..." fragment so a URL can be re-based onto another hash route. */
+    private static String trimHash(String url) {
+        int i = url.indexOf('#');
+        return i >= 0 ? url.substring(0, i) : url;
+    }
+
+    /** Full URL of a hash route in the current environment (e.g. {@code #/PDQAS/latestNews}). */
+    public String route(String hashRoute) {
+        return appBase + hashRoute;
+    }
+
     /**
-     * Opens the SPA through the service-selection root route: navigates to
+     * Opens the SPA through the service-selection root route of the
+     * environment: navigates to the base of {@link #loginUrl} with
      * {@code #/login}, clicks the "Families Clinics (Civil Service Eligible
      * Persons)" option and waits for the PDQAS login form to render (the SPA
-     * lazy-loads the service's micro-app after the route change). Throws when
-     * the login form does not appear or the browser does not end up on the
-     * PDQAS login route.
+     * lazy-loads the service's micro-app after the route change). When the
+     * picker is absent, the login URL is opened directly. Afterwards the real
+     * SPA base is captured for all later routes. Throws when the login form
+     * does not appear or the route is not the PDQAS login route.
      */
     public void open() {
-        page.navigate(SERVICE_SELECTION_URL, new Page.NavigateOptions()
+        page.navigate(trimHash(loginUrl) + "#/login", new Page.NavigateOptions()
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         // Wait for the SPA to finish bootstrapping and render the service picker
         try {
@@ -285,13 +330,20 @@ public class OnlineBookingLoginPagePDQA {
             // Some analytics/long-poll requests may keep the network busy;
             // the element waits below are the authoritative check.
         }
-        familiesClinicsOption.waitFor(new Locator.WaitForOptions().setTimeout(20_000));
-        familiesClinicsOption.click();
+        try {
+            familiesClinicsOption.waitFor(new Locator.WaitForOptions().setTimeout(15_000));
+            familiesClinicsOption.click();
+        } catch (PlaywrightException noPicker) {
+            page.navigate(loginUrl, new Page.NavigateOptions()
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        }
         usernameInput.waitFor(new Locator.WaitForOptions().setTimeout(20_000));
         if (!page.url().contains(LOGIN_ROUTE_HASH)) {
             throw new IllegalStateException("Expected the PDQAS login route after selecting"
                     + " Families Clinics (Civil Service Eligible Persons), but at: " + page.url());
         }
+        // Remember where the SPA really lives (an entry alias has forwarded by now).
+        appBase = trimHash(page.url());
     }
 
     public OnlineBookingLoginPagePDQA fillUsername(String username) {
@@ -400,7 +452,20 @@ public class OnlineBookingLoginPagePDQA {
                     + latest.actAnswer());
             return latest.actAnswer();
         }
-        return CaptchaOcr.solveClean(latest.imageBase64());
+        // OCR fallback (no captchaForACT, e.g. PRD): only hand back a read the
+        // preprocessing/PSM passes agree on. A low-consensus guess is reported
+        // as unreadable so the caller refreshes the image instead of sending a
+        // wrong answer to the backend (a failed login submission).
+        CaptchaOcr.Result ocr = CaptchaOcr.solveCleanWithConfidence(latest.imageBase64());
+        if (ocr == null) {
+            return null;
+        }
+        if (ocr.agree() != null && ocr.agree() < OCR_MIN_AGREE) {
+            System.out.println("[captcha] OCR too weak (" + ocr.agree() + " of 4 preprocessing"
+                    + " variants agree, need " + OCR_MIN_AGREE + "), skipping image: " + ocr.text());
+            return null;
+        }
+        return ocr.text();
     }
 
     /** Clicks "Renew the image" to request a fresh captcha (also consumed by {@link #solveCurrentCaptcha(long)}). */
@@ -535,7 +600,7 @@ public class OnlineBookingLoginPagePDQA {
         journeyCheck("step " + firstStep + " (" + langLabel + "): home shows the appointment"
                 + " marker (URL: " + page.url() + ")", isOnRoute("/PDQAS"));
 
-        openRoute(LATEST_NEWS_URL);
+        openRoute(route(LATEST_NEWS_ROUTE));
         nextButton.click();
         page.waitForURL(url -> url.toString().contains("#/PDQAS")
                         && !url.toString().contains("latestNews"),
@@ -545,12 +610,12 @@ public class OnlineBookingLoginPagePDQA {
                         + " leads back to home with the appointment marker (URL: " + page.url() + ")",
                 isOnRoute("/PDQAS"));
 
-        openRouteAndWaitFor(CHANGE_PROFILE_URL, profileMarker);
+        openRouteAndWaitFor(route(CHANGE_PROFILE_ROUTE), profileMarker);
         journeyCheck("step " + (firstStep + 2) + " (" + langLabel + "): change-profile page"
                 + " shows its heading (URL: " + page.url() + ")",
                 isOnRoute("/PDQAS/changeProfile"));
 
-        openRouteAndWaitFor(CHANGE_PASSWORD_URL, passwordMarker);
+        openRouteAndWaitFor(route(CHANGE_PASSWORD_ROUTE), passwordMarker);
         journeyCheck("step " + (firstStep + 3) + " (" + langLabel + "): change-password page"
                 + " shows its heading (URL: " + page.url() + ")",
                 isOnRoute("/PDQAS/changePassword"));
@@ -579,12 +644,12 @@ public class OnlineBookingLoginPagePDQA {
         languageWalk("EN", 1, HOME_MARKER_TEXT, CHANGE_PROFILE_MARKER_TEXT,
                 CHANGE_PASSWORD_MARKER_TEXT, nextButton);
 
-        openRoute(HOME_URL);
+        openRoute(route(HOME_ROUTE));
         switchToTraditionalChinese();
         languageWalk("繁體", 5, HOME_MARKER_TEXT_ZH, CHANGE_PROFILE_MARKER_TEXT_ZH,
                 CHANGE_PASSWORD_MARKER_TEXT_ZH, nextButtonZh);
 
-        openRoute(HOME_URL);
+        openRoute(route(HOME_ROUTE));
         switchToSimplifiedChinese();
         languageWalk("简体", 9, HOME_MARKER_TEXT_SC, CHANGE_PROFILE_MARKER_TEXT_SC,
                 CHANGE_PASSWORD_MARKER_TEXT_SC, nextButtonSc);
@@ -610,6 +675,8 @@ public class OnlineBookingLoginPagePDQA {
      * Credentials (never hard-code secrets): -Dob.login=... -Dob.password=...
      * or PDQA_LOGIN / PDQA_PASSWORD env vars; the run aborts when they are
      * absent. ({@code run.ps1 pdqa} wires the built-in test account in.)
+     * Environment: -Dob.loginUrl=... selects the login URL under test
+     * (default Non-PRD {@link #URL}; run.ps1 -Env PRD1/PRD2/PRD3 sets it).
      *
      * Run with Maven exec (test scope includes this class):
      *   mvn test-compile exec:java \
@@ -626,6 +693,9 @@ public class OnlineBookingLoginPagePDQA {
 
         String login = firstNonBlank(System.getProperty("ob.login"), System.getenv("PDQA_LOGIN"));
         String password = firstNonBlank(System.getProperty("ob.password"), System.getenv("PDQA_PASSWORD"));
+        // Environment under test: Non-PRD by default, PRD1/2/3 via -Dob.loginUrl (run.ps1 -Env).
+        String loginUrl = System.getProperty("ob.loginUrl", URL);
+        System.out.println("[SMOKE] environment login URL: " + loginUrl);
         if (login == null || password == null) {
             System.out.println("[SMOKE] FAILED: the login-only run needs real credentials — set"
                     + " -Dob.login/-Dob.password or PDQA_LOGIN/PDQA_PASSWORD env vars");
@@ -649,25 +719,34 @@ public class OnlineBookingLoginPagePDQA {
             page.setDefaultTimeout(30_000);
 
             try {
-                OnlineBookingLoginPagePDQA loginPage = new OnlineBookingLoginPagePDQA(page);
+                OnlineBookingLoginPagePDQA loginPage = new OnlineBookingLoginPagePDQA(page, loginUrl);
                 loginPage.open();
 
                 check("login form is visible", loginPage.isLoginFormVisible());
                 check("captcha input is visible", loginPage.isCaptchaVisible());
 
                 // ---- Login (captcha retry loop, mirrors OnlineBookingOcrLoginTest) ----
-                final int maxAttempts = Integer.getInteger("ob.attempts", 5);
+                // Two budgets: captcha images read (cheap — a weak OCR read just
+                // refreshes the image) and login submissions sent (each wrong one
+                // is a failed login on the backend, so only confident reads go out).
+                final int maxAttempts = Integer.getInteger("ob.attempts", 10);
+                final int maxReads = Integer.getInteger("ob.reads", 60);
                 boolean accepted = false;
                 String failure = null;
-                for (int attempt = 1; attempt <= maxAttempts && !accepted; attempt++) {
+                int attempt = 0;
+                int reads = 0;
+                while (!accepted && attempt < maxAttempts && reads < maxReads) {
                     String answer = loginPage.solveCurrentCaptcha(20_000);
+                    reads++;
                     if (answer == null || answer.length() != 4) {
-                        System.out.println("attempt " + attempt + ": captcha unreadable"
+                        System.out.println("read " + reads + "/" + maxReads + ": captcha unreadable"
                                 + (answer == null ? "" : " [" + answer + "]") + ", renewing image");
                         loginPage.reloadCaptcha();
                         continue;
                     }
-                    System.out.println("attempt " + attempt + ": captcha answer = " + answer);
+                    attempt++;
+                    System.out.println("attempt " + attempt + "/" + maxAttempts + " (read " + reads
+                            + "): captcha answer = " + answer);
                     // Re-fill credentials every time: the SPA clears the form
                     // after a failed login attempt.
                     loginPage.fillUsername(login);
@@ -715,7 +794,13 @@ public class OnlineBookingLoginPagePDQA {
                     failure = "backend rejected login (" + errMsgOf(body) + ")";
                     break;
                 }
-                check("login accepted (maxAttempts=" + maxAttempts
+                if (!accepted && failure == null) {
+                    failure = reads >= maxReads
+                            ? "no confident captcha read within " + maxReads + " images"
+                            : "gave up after " + attempt + " submissions";
+                }
+                check("login accepted (submissions=" + attempt + "/" + maxAttempts
+                        + ", images read=" + reads + "/" + maxReads
                         + (failure == null ? "" : "; " + failure) + ")", accepted);
 
                 // ---- Post-login journey: English/繁體/简体 walks + logout ----

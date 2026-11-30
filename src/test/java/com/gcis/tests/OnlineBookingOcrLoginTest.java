@@ -18,9 +18,11 @@ import static org.junit.jupiter.api.Assertions.*;
  * {@link OnlineBookingLoginPage#postLoginJourney()}).
  *
  * The captcha is solved with OCR (macOS Vision or tesseract — see
- * {@link com.gcis.support.CaptchaOcr}). By default up to 5 captcha attempts
- * are made; set -Dob.attempts=N to change the budget when OCR misreads
- * (it is case-sensitive & noisy).
+ * {@link com.gcis.support.CaptchaOcr}). On the test environment the backend
+ * echoes the answer (captchaForACT) and OCR is never needed; elsewhere only
+ * OCR reads the preprocessing variants agree on are submitted (see
+ * {@code ocr.minAgree}). Budgets: -Dob.attempts=N login submissions
+ * (default 10) within -Dob.reads=N captcha images (default 60).
  *
  * Credentials come from system properties or environment variables
  * (never hard-code secrets):
@@ -45,7 +47,9 @@ class OnlineBookingOcrLoginTest extends TestBase {
     @org.junit.jupiter.api.BeforeEach
     public void setUp() {
         super.setUp();
-        loginPage = new OnlineBookingLoginPage(page);
+        // Environment under test: Non-PRD by default, PRD1/2/3 via -Dob.loginUrl (run.ps1 -Env).
+        loginPage = new OnlineBookingLoginPage(page,
+                System.getProperty("ob.loginUrl", OnlineBookingLoginPage.URL));
     }
 
     @Test
@@ -61,25 +65,33 @@ class OnlineBookingOcrLoginTest extends TestBase {
         loginPage.fillUsername(login);
         loginPage.fillPassword(password);
 
-        // Attempt budget: default 5. OCR is case-sensitive and noisy —
-        // adjust via -Dob.attempts=N if the test becomes flaky.
-        final int maxAttempts = Integer.getInteger("ob.attempts", 5);
+        // Two budgets: captcha images read (cheap — a weak OCR read just
+        // refreshes the image; -Dob.reads=N, default 60) and login submissions
+        // sent (-Dob.attempts=N, default 10). OCR is noisy, so only reads the
+        // preprocessing variants agree on are submitted.
+        final int maxAttempts = Integer.getInteger("ob.attempts", 10);
+        final int maxReads = Integer.getInteger("ob.reads", 60);
         String lastCaptcha = null;
         String lastErrMsg = null;
         Integer lastRespCode = null;
         boolean accepted = false;
+        int attempt = 0;
+        int reads = 0;
 
-        for (int attempt = 1; attempt <= maxAttempts && !accepted; attempt++) {
+        while (!accepted && attempt < maxAttempts && reads < maxReads) {
             // Wait for the captcha image captured on the wire and OCR it.
             String answer = loginPage.solveCurrentCaptcha(20_000);
+            reads++;
             if (answer == null || answer.length() != 4) {
-                System.out.println("attempt " + attempt + ": OCR unreadable"
+                System.out.println("read " + reads + "/" + maxReads + ": OCR unreadable"
                         + (answer == null ? "" : " [" + answer + "]") + ", renewing image");
                 loginPage.reloadCaptcha();
                 continue;
             }
+            attempt++;
             lastCaptcha = answer;
-            System.out.println("attempt " + attempt + ": captcha answer = " + answer);
+            System.out.println("attempt " + attempt + "/" + maxAttempts + " (read " + reads
+                    + "): captcha answer = " + answer);
             // Re-fill credentials every time: the SPA clears the form after a
             // failed login, and client-side validation would silently block
             // the submit if a required field became empty.
@@ -146,7 +158,8 @@ class OnlineBookingOcrLoginTest extends TestBase {
             break;
         }
 
-        assertTrue(accepted, "Login should succeed (maxAttempts=" + maxAttempts
+        assertTrue(accepted, "Login should succeed (submissions=" + attempt + "/" + maxAttempts
+                + ", images read=" + reads + "/" + maxReads
                 + "; last answer: " + lastCaptcha + ", last respCode: " + lastRespCode
                 + ", last errMsg: " + lastErrMsg + ")");
         System.out.println("LOGIN OK, now at: " + loginPage.currentUrl());
